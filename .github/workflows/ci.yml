@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Rust fmt
+        run: cargo fmt --check
+      - name: Rust check
+        run: cargo check
+      - name: Rust clippy
+        run: cargo clippy -- -D warnings
+      - name: Rust test
+        run: cargo test
+
+  typescript-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install TypeScript client deps
+        run: npm ci
+        working-directory: clients/typescript
+      - name: Build TypeScript client
+        run: npm run build
+        working-directory: clients/typescript

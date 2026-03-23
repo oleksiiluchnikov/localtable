@@ -1,0 +1,26 @@
+{
+  "name": "localtable-client",
+  "version": "0.1.0",
+  "description": "TypeScript client for the localtable daemon",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "airtable",
+    "cache",
+    "client"
+  ],
+  "author": "Oleksii Luchnikov",
+  "license": "MIT",
+  "dependencies": {
+    "msgpack-lite": "^0.1.26"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/msgpack-lite": "^0.1.8",
+    "typescript": "^5.0.0"
+  }
+}

@@ -1,0 +1,22 @@
+# Rust
+target/
+**/*.rs.bk
+
+# macOS
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Test data
+test_data/
+
+# Logs
+*.log
+
+# TypeScript client build artifacts
+clients/typescript/dist/
+clients/typescript/node_modules/

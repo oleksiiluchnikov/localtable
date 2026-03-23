@@ -1,0 +1,66 @@
+[package]
+name = "localtable"
+version = "0.1.0"
+edition = "2021"
+authors = ["Oleksii Luchnikov"]
+description = "Airtable-compatible local cache daemon for macOS/Linux developer tools"
+license = "MIT"
+repository = "https://github.com/oleksiiluchnikov/localtable"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1.35", features = ["full"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+
+# HTTP server
+axum = "0.7"
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.5", features = ["trace", "cors"] }
+
+# HTTP client for Airtable API
+reqwest = { version = "0.12", features = ["json"] }
+
+# Serialization
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# MessagePack - pinned to versions without edition2024 requirement
+rmp = "=0.8.14"
+rmp-serde = "=1.1.2"
+
+# Cache & Storage
+dashmap = "5.5"  # Concurrent HashMap
+lru = "0.12"     # O(1) LRU cache
+
+# Utilities
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.4", features = ["derive"] }
+dirs = "5.0"  # XDG directories
+parking_lot = "0.12"  # Fast mutexes
+futures = "0.3"
+chrono = "0.4"  # Timestamps
+toml = "0.8"  # Config parsing
+md5 = "0.7"  # Hashing for cache keys
+
+[dev-dependencies]
+tempfile = "3.8"
+criterion = "0.5"
+tower = { version = "0.4", features = ["util"] }
+http-body-util = "0.1"
+tokio = { version = "1.35", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+
+[[bin]]
+name = "localtable"
+path = "src/main.rs"
+
+[lib]
+name = "localtable"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

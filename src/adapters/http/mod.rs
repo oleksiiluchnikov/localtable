@@ -19,16 +19,16 @@ pub async fn serve(state: Arc<AppState>, port: u16) -> Result<()> {
 
 /// Start HTTP server with a pre-bound TcpListener.
 pub async fn serve_listener(state: Arc<AppState>, listener: tokio::net::TcpListener) -> Result<()> {
-    let app = build_router(state);
     let addr = listener.local_addr()?;
+    let app = build_router(state, addr.port());
     info!("HTTP server listening on {}", addr);
     axum::serve(listener, app).await?;
     Ok(())
 }
 
-pub(crate) fn build_router(state: Arc<AppState>) -> axum::Router {
+pub(crate) fn build_router(state: Arc<AppState>, port: u16) -> axum::Router {
     let cors = CorsLayer::new()
-        .allow_origin(localhost_origins())
+        .allow_origin(localhost_origins(port))
         .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
@@ -78,13 +78,18 @@ pub(crate) fn build_router(state: Arc<AppState>) -> axum::Router {
         .layer(cors)
 }
 
-fn localhost_origins() -> [HeaderValue; 4] {
-    [
+fn localhost_origins(port: u16) -> Vec<HeaderValue> {
+    let mut origins = vec![
         HeaderValue::from_static("http://localhost"),
-        HeaderValue::from_static("http://localhost:8899"),
         HeaderValue::from_static("http://127.0.0.1"),
-        HeaderValue::from_static("http://127.0.0.1:8899"),
-    ]
+    ];
+    if let Ok(origin) = HeaderValue::from_str(&format!("http://localhost:{port}")) {
+        origins.push(origin);
+    }
+    if let Ok(origin) = HeaderValue::from_str(&format!("http://127.0.0.1:{port}")) {
+        origins.push(origin);
+    }
+    origins
 }
 
 #[cfg(test)]
@@ -102,7 +107,7 @@ mod tests {
     fn make_app(dir: &std::path::Path) -> Router {
         let config = test_config(dir);
         let state = Arc::new(AppState::new(config).unwrap());
-        build_router(state)
+        build_router(state, 8899)
     }
 
     async fn response_body(response: axum::response::Response) -> serde_json::Value {
@@ -197,7 +202,7 @@ mod tests {
         let config = test_config(dir.path());
         let state = Arc::new(AppState::new(config).unwrap());
 
-        let make_router = || build_router(state.clone());
+        let make_router = || build_router(state.clone(), 8899);
 
         let records_json = serde_json::json!([
             {"id": "rec1", "fields": {"Name": "Alice"}, "createdTime": "2024-01-01T00:00:00.000Z"},
@@ -233,5 +238,44 @@ mod tests {
         assert_eq!(returned_records.as_array().unwrap().len(), 2);
         assert_eq!(returned_records[0]["id"], "rec1");
         assert_eq!(returned_records[1]["id"], "rec2");
+    }
+
+    #[tokio::test]
+    async fn malformed_post_record_payload_returns_400() {
+        let dir = TempDir::new().unwrap();
+        let app = make_app(dir.path());
+
+        let req = HttpRequest::builder()
+            .method(http::Method::POST)
+            .uri("/v0/appTEST/tblTEST")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"unexpected":true}"#))
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn cors_allows_configured_custom_port_origin() {
+        let dir = TempDir::new().unwrap();
+        let state = Arc::new(AppState::new(test_config(dir.path())).unwrap());
+        let app = build_router(state, 9911);
+
+        let req = HttpRequest::builder()
+            .method(http::Method::GET)
+            .uri("/_local/health")
+            .header(http::header::ORIGIN, "http://127.0.0.1:9911")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(http::header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://127.0.0.1:9911")
+        );
     }
 }

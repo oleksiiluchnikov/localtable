@@ -24,6 +24,10 @@ impl AirtableClient {
             .context("Failed to send base metadata request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
@@ -95,6 +99,10 @@ impl AirtableClient {
             .context("Failed to send record fetch request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
@@ -135,6 +143,10 @@ impl AirtableClient {
             .context("Failed to send field creation request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let error_body = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(

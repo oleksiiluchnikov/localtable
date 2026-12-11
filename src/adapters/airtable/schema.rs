@@ -76,6 +76,11 @@ impl AirtableClient {
 
         let status = response.status();
 
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
+
         if !status.is_success() {
             let error_body: String = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
@@ -485,11 +490,19 @@ impl AirtableClient {
         let mut ids_to_resolve: HashMap<String, HashSet<String>> = HashMap::new();
 
         for record in records.iter() {
-            for (field_name, value) in &record.fields {
-                let field_id = match field_name_to_id.get(field_name) {
-                    Some(id) => id.as_str(),
-                    None => continue,
-                };
+            for (field_key, value) in &record.fields {
+                let field_id =
+                    match field_name_to_id
+                        .get(field_key)
+                        .map(String::as_str)
+                        .or_else(|| {
+                            field_to_linked
+                                .contains_key(field_key.as_str())
+                                .then_some(field_key.as_str())
+                        }) {
+                        Some(id) => id,
+                        None => continue,
+                    };
                 let linked_table_id = match field_to_linked.get(field_id) {
                     Some(id) => *id,
                     None => continue,
@@ -556,11 +569,19 @@ impl AirtableClient {
         }
 
         for record in records.iter_mut() {
-            for (field_name, value) in record.fields.iter_mut() {
-                let field_id = match field_name_to_id.get(field_name) {
-                    Some(id) => id.as_str(),
-                    None => continue,
-                };
+            for (field_key, value) in record.fields.iter_mut() {
+                let field_id =
+                    match field_name_to_id
+                        .get(field_key)
+                        .map(String::as_str)
+                        .or_else(|| {
+                            field_to_linked
+                                .contains_key(field_key.as_str())
+                                .then_some(field_key.as_str())
+                        }) {
+                        Some(id) => id,
+                        None => continue,
+                    };
                 let linked_table_id = match field_to_linked.get(field_id) {
                     Some(id) => *id,
                     None => continue,
@@ -1026,5 +1047,70 @@ mod tests {
             records[0].fields.get("Initiative (from Feature)"),
             Some(&json!(["Publish"]))
         );
+    }
+
+    #[tokio::test]
+    async fn resolve_linked_records_supports_records_keyed_by_field_id() {
+        let client = AirtableClient::new(
+            reqwest::Client::new(),
+            String::new(),
+            Arc::new(RateLimiter::new(10, 10)),
+        );
+        let schema = json!({
+            "tables": [
+                {
+                    "id": "tblTasks",
+                    "primaryFieldId": "fldTitle",
+                    "fields": [
+                        { "id": "fldTitle", "name": "Title", "type": "singleLineText" },
+                        {
+                            "id": "fldStatus",
+                            "name": "Status",
+                            "type": "multipleRecordLinks",
+                            "options": { "linkedTableId": "tblStatuses" }
+                        }
+                    ]
+                },
+                {
+                    "id": "tblStatuses",
+                    "primaryFieldId": "fldName",
+                    "fields": [
+                        { "id": "fldName", "name": "Name", "type": "singleLineText" }
+                    ]
+                }
+            ]
+        });
+
+        client.schema_cache.write().await.insert(
+            "appTEST".to_string(),
+            CachedJsonValue {
+                value: schema,
+                fetched_at: Instant::now(),
+            },
+        );
+        client
+            .update_cached_primary_field_names(
+                "appTEST",
+                "tblStatuses",
+                "Name",
+                HashMap::from([("recOpen".to_string(), "Open".to_string())]),
+            )
+            .await;
+
+        let mut records = vec![Record {
+            id: "recTask".to_string(),
+            fields: HashMap::from([
+                ("fldTitle".to_string(), json!("Ship")),
+                ("fldStatus".to_string(), json!(["recOpen"])),
+            ]),
+            created_time: "2024-01-01T00:00:00.000Z".to_string(),
+        }];
+
+        client
+            .resolve_linked_records("appTEST", "tblTasks", &mut records)
+            .await
+            .expect("field-id keyed linked records should resolve");
+
+        assert_eq!(records[0].fields.get("fldStatus"), Some(&json!(["Open"])));
     }
 }

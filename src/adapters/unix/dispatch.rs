@@ -178,7 +178,7 @@ pub async fn handle_request(state: Arc<AppState>, request: Request) -> Response 
                             )
                             .await
                             .map(Into::into),
-                            Err(error) => Err(anyhow::Error::from(error)),
+                            Err(error) => Err(anyhow::anyhow!("Invalid request body: {error}")),
                         }
                     }
                     Ok(payload) => {
@@ -192,7 +192,7 @@ pub async fn handle_request(state: Arc<AppState>, request: Request) -> Response 
                             )
                             .await
                             .map(Into::into),
-                            Err(error) => Err(anyhow::Error::from(error)),
+                            Err(error) => Err(anyhow::anyhow!("Invalid request body: {error}")),
                         }
                     }
                     Err(error) => Err(error),
@@ -287,13 +287,16 @@ fn extract_upstream_token(headers: &HashMap<String, String>) -> Option<String> {
 
 fn parse_body<T: DeserializeOwned>(body: Option<serde_json::Value>) -> anyhow::Result<T> {
     match body {
-        Some(body) => serde_json::from_value(body).map_err(anyhow::Error::from),
-        None => Ok(serde_json::from_value(serde_json::json!({}))?),
+        Some(body) => serde_json::from_value(body)
+            .map_err(|error| anyhow::anyhow!("Invalid request body: {error}")),
+        None => serde_json::from_value(serde_json::json!({}))
+            .map_err(|error| anyhow::anyhow!("Invalid request body: {error}")),
     }
 }
 
 fn require_typed_body<T: DeserializeOwned>(body: Option<serde_json::Value>) -> anyhow::Result<T> {
-    serde_json::from_value(require_body(body)?).map_err(anyhow::Error::from)
+    serde_json::from_value(require_body(body)?)
+        .map_err(|error| anyhow::anyhow!("Invalid request body: {error}"))
 }
 
 fn require_body(body: Option<serde_json::Value>) -> anyhow::Result<serde_json::Value> {
@@ -304,6 +307,7 @@ fn error_response(error: anyhow::Error) -> (u16, ResponseBody) {
     let message = error.to_string();
     let (code, status) = if message.contains("Invalid path")
         || message.contains("Invalid cache scope")
+        || message.contains("Invalid request body")
         || message.contains("must not be empty")
         || message.contains("Missing request body")
         || message.contains("Missing required query parameter")
@@ -334,5 +338,23 @@ mod tests {
         headers.clear();
         headers.insert("x-airtable-api-key".into(), "test-token".into());
         assert!(extract_upstream_token(&headers).is_none());
+    }
+
+    #[tokio::test]
+    async fn malformed_create_record_body_returns_400() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let state = Arc::new(AppState::new(crate::testing::test_config(dir.path())).unwrap());
+        let response = handle_request(
+            state,
+            Request {
+                id: Some("req-bad".into()),
+                method: "POST".into(),
+                path: "/v0/appTEST/tblTEST".into(),
+                body: Some(serde_json::json!({ "unexpected": true })),
+                headers: HashMap::new(),
+            },
+        )
+        .await;
+        assert_eq!(response.status, 400);
     }
 }

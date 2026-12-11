@@ -19,7 +19,7 @@ pub async fn run() -> Result<()> {
             runtime::start_daemon(port).await
         }
         Commands::Serve { port } => {
-            info!("Starting HTTP server on port {}", port);
+            info!("Starting HTTP server");
             runtime::start_http_only(port).await
         }
         Commands::Status { json } => maintenance::check_status(json).await,

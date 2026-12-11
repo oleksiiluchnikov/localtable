@@ -4,8 +4,6 @@ import ServiceManagement
 import SwiftUI
 
 private let defaultServiceLabel = "dev.localtable.daemon"
-private let launchdStdoutLogPath = "/tmp/localtable.stdout.log"
-private let launchdStderrLogPath = "/tmp/localtable.stderr.log"
 private let trackedBaseIDsDefaultsKey = "trackedBaseIDs"
 
 private struct StatusPayload: Decodable, Sendable {
@@ -443,7 +441,7 @@ final class LocaltableController: ObservableObject {
     }
 
     func openLogLocation() {
-        let candidatePaths = [launchdStdoutLogPath, launchdStderrLogPath, snapshot.logPath]
+        let candidatePaths = [snapshot.logPath]
         let logURLs = candidatePaths
             .map { URL(fileURLWithPath: $0) }
             .filter { fileManager.fileExists(atPath: $0.path) }

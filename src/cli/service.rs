@@ -40,6 +40,22 @@ pub(crate) fn service_paths() -> Result<Option<ServicePaths>> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn write_private_file(path: &Path, content: &str, mode: u32) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(mode)
+        .open(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    file.write_all(content.as_bytes())?;
+    Ok(())
+}
+
 pub(crate) fn install_service(
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] write_secrets: bool,
 ) -> Result<()> {
@@ -59,14 +75,16 @@ pub(crate) fn install_service(
 
         let config_dir = Config::resolve_config_dir()?;
         std::fs::create_dir_all(&config_dir)?;
+        std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
+        let log_path = config_dir.join("daemon.log");
 
         let api_key = std::env::var("AIRTABLE_API_KEY").ok();
         if write_secrets {
             if let Some(key) = &api_key {
-                std::fs::write(&paths.secrets_path, format!("AIRTABLE_API_KEY={}\n", key))?;
-                std::fs::set_permissions(
+                write_private_file(
                     &paths.secrets_path,
-                    std::fs::Permissions::from_mode(0o600),
+                    &format!("AIRTABLE_API_KEY={}\n", key),
+                    0o600,
                 )?;
                 println!("Credentials written to: {}", paths.secrets_path.display());
             } else {
@@ -75,8 +93,7 @@ pub(crate) fn install_service(
         }
 
         let wrapper_content = wrapper_script_content(&paths.secrets_path, &binary_path);
-        std::fs::write(&paths.wrapper_path, wrapper_content)?;
-        std::fs::set_permissions(&paths.wrapper_path, std::fs::Permissions::from_mode(0o700))?;
+        write_private_file(&paths.wrapper_path, &wrapper_content, 0o700)?;
 
         let plist_content = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -99,13 +116,14 @@ pub(crate) fn install_service(
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/localtable.stdout.log</string>
+    <string>{log}</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/localtable.stderr.log</string>
+    <string>{log}</string>
 </dict>
 </plist>"#,
             label = paths.label,
             wrapper = paths.wrapper_path.display(),
+            log = log_path.display(),
         );
         std::fs::write(&paths.plist_path, plist_content)?;
 

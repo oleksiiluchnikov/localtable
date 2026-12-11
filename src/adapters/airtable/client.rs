@@ -170,7 +170,8 @@ impl AirtableClient {
             let status = response.status();
 
             if status == StatusCode::TOO_MANY_REQUESTS {
-                tracing::warn!("Rate limited by Airtable API (429)");
+                self.rate_limiter.record_rate_limit(base_id);
+                tracing::warn!("Rate limited by Airtable API (429) for base {}", base_id);
                 return Err(anyhow::anyhow!("Rate limited by Airtable"));
             }
 

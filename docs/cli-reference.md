@@ -45,7 +45,7 @@ Start HTTP server only
 Usage: localtable serve [OPTIONS]
 
 Options:
-      --port <PORT>  [default: 8899]
+      --port <PORT>  
   -h, --help         Print help
 ```
 

@@ -97,9 +97,15 @@ impl Config {
         let cache_dir = Self::resolve_cache_dir()?;
         let config_dir = Self::resolve_config_dir()?;
 
-        // Ensure directories exist
+        // Ensure directories exist with owner-only permissions on Unix.
         std::fs::create_dir_all(&cache_dir)?;
         std::fs::create_dir_all(&config_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cache_dir, std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
 
         let socket_path = cache_dir.join("localtable.sock");
         let log_path = config_dir.join("daemon.log");

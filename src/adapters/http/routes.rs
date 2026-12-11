@@ -143,7 +143,7 @@ pub async fn create_record(
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if payload.get("records").is_some() {
         let payload: crud_service::BatchCreateRequest =
-            serde_json::from_value(payload).map_err(internal_error)?;
+            serde_json::from_value(payload).map_err(bad_request)?;
         crud_service::create_batch_records(
             state,
             &base_id,
@@ -156,7 +156,7 @@ pub async fn create_record(
         .map_err(map_error)
     } else {
         let payload: crud_service::CreateRecordRequest =
-            serde_json::from_value(payload).map_err(internal_error)?;
+            serde_json::from_value(payload).map_err(bad_request)?;
         crud_service::create_single_record(
             state,
             &base_id,
@@ -295,6 +295,10 @@ fn map_error(error: anyhow::Error) -> (StatusCode, String) {
         return (StatusCode::BAD_REQUEST, message);
     }
     (StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+fn bad_request(error: impl ToString) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, error.to_string())
 }
 
 fn internal_error(error: impl ToString) -> (StatusCode, String) {

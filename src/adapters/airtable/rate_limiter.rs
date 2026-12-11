@@ -3,10 +3,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 
-/// Token bucket rate limiter
+/// Official Airtable cooldown window after an HTTP 429 response.
+const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Token bucket rate limiter with per-base HTTP 429 cooldown tracking.
 pub struct RateLimiter {
     global_bucket: Arc<TokenBucket>,
     per_base_buckets: Arc<DashMap<String, TokenBucket>>,
+    per_base_cooldowns: Arc<DashMap<String, Instant>>,
     per_base_rate: u32,
 }
 
@@ -15,12 +19,37 @@ impl RateLimiter {
         Self {
             global_bucket: Arc::new(TokenBucket::new(global_rate, global_rate)),
             per_base_buckets: Arc::new(DashMap::new()),
+            per_base_cooldowns: Arc::new(DashMap::new()),
             per_base_rate,
         }
     }
 
-    /// Acquire permission to make request (waits if rate limited)
+    /// Record an upstream HTTP 429 response for a base, activating the 30-second cooldown.
+    pub fn record_rate_limit(&self, base_id: &str) {
+        self.record_rate_limit_for(base_id, RATE_LIMIT_COOLDOWN);
+    }
+
+    /// Record an upstream HTTP 429 cooldown with an explicit duration.
+    pub fn record_rate_limit_for(&self, base_id: &str, duration: Duration) {
+        self.per_base_cooldowns
+            .insert(base_id.to_string(), Instant::now() + duration);
+    }
+
+    /// Acquire permission to make a request, failing fast while a base cooldown is active.
     pub async fn acquire(&self, base_id: &str) -> anyhow::Result<()> {
+        if let Some(until) = self.per_base_cooldowns.get(base_id).map(|entry| *entry) {
+            let now = Instant::now();
+            if now < until {
+                let remaining = until.duration_since(now).as_secs().max(1);
+                anyhow::bail!(
+                    "Rate limited by Airtable (cooldown active for {}s for base {})",
+                    remaining,
+                    base_id
+                );
+            }
+            self.per_base_cooldowns.remove(base_id);
+        }
+
         // Check global rate limit
         while !self.global_bucket.try_acquire() {
             sleep(Duration::from_millis(20)).await;
@@ -89,5 +118,33 @@ impl TokenBucket {
             *tokens = (*tokens + new_tokens).min(self.capacity as f64);
             *last_refill = now;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn per_base_cooldown_blocks_until_expired_without_affecting_other_bases() {
+        let limiter = RateLimiter::new(50, 5);
+        limiter.record_rate_limit_for("appLimited", Duration::from_millis(40));
+
+        let err = limiter
+            .acquire("appLimited")
+            .await
+            .expect_err("base in cooldown must fail fast");
+        assert!(err.to_string().contains("cooldown active"));
+
+        limiter
+            .acquire("appOther")
+            .await
+            .expect("other bases must remain unaffected");
+
+        sleep(Duration::from_millis(50)).await;
+        limiter
+            .acquire("appLimited")
+            .await
+            .expect("base should recover after cooldown expires");
     }
 }

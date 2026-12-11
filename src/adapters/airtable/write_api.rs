@@ -30,6 +30,10 @@ impl AirtableClient {
             .context("Failed to send create request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
@@ -77,6 +81,10 @@ impl AirtableClient {
                 .context("Failed to send batch create request to Airtable")?;
 
             let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.rate_limiter.record_rate_limit(base_id);
+                return Err(anyhow::anyhow!("Rate limited by Airtable"));
+            }
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 return Err(anyhow::anyhow!(
@@ -129,6 +137,10 @@ impl AirtableClient {
             .context("Failed to send update request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(
@@ -176,6 +188,10 @@ impl AirtableClient {
                 .context("Failed to send batch update request to Airtable")?;
 
             let status = response.status();
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                self.rate_limiter.record_rate_limit(base_id);
+                return Err(anyhow::anyhow!("Rate limited by Airtable"));
+            }
             if !status.is_success() {
                 let text = response.text().await.unwrap_or_default();
                 return Err(anyhow::anyhow!(
@@ -223,6 +239,10 @@ impl AirtableClient {
             .context("Failed to send delete request to Airtable")?;
 
         let status = response.status();
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            self.rate_limiter.record_rate_limit(base_id);
+            return Err(anyhow::anyhow!("Rate limited by Airtable"));
+        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(anyhow::anyhow!(

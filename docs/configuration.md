@@ -51,6 +51,6 @@ encryption), are disposable, and can be purged at any time with
 
 On macOS, `localtable install --write-secrets` writes the current
 `AIRTABLE_API_KEY` to a mode-0600 secrets file for `launchd`. Without that flag
-the installer does not write a token. The `launchd` service captures output in
-`/tmp/localtable.stdout.log` and `/tmp/localtable.stderr.log`; foreground
-logging writes to standard output.
+the installer does not write a token. The `launchd` service writes output to
+`daemon.log` in the configuration directory (read by `localtable logs`);
+foreground runs log to standard output.

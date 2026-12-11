@@ -19,8 +19,8 @@ pub(crate) enum Commands {
     },
     /// Start HTTP server only
     Serve {
-        #[arg(long, default_value = "8899")]
-        port: u16,
+        #[arg(long)]
+        port: Option<u16>,
     },
     /// Check daemon status
     Status {

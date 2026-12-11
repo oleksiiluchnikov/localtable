@@ -86,8 +86,10 @@ pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn start_http_only(port: u16) -> Result<()> {
+pub(crate) async fn start_http_only(port_override: Option<u16>) -> Result<()> {
     let config = Config::load()?;
+    let port = port_override.unwrap_or(config.port);
+    info!("HTTP port: {}", port);
     let state = Arc::new(AppState::new(config.clone())?);
 
     let http_handle = tokio::spawn(async move {

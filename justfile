@@ -12,25 +12,37 @@ default:
 
 # Check code (fast type-check, no build)
 check:
-    cargo check
+    cargo check --workspace --all-targets
 
 # Run clippy lints
 lint:
-    cargo clippy -- -D warnings
+    cargo clippy --workspace --all-targets -- -D warnings
 
 # Format code
 fmt:
-    cargo fmt
+    cargo fmt --all
 
 # Run all tests
 test:
-    cargo test
+    cargo test --workspace
+
+# Run the live cached-read benchmark harness
+perf-live-cached-reads:
+    cargo run --release --bin live_cached_read_bench --
 
 # Build release binary
 build:
     @echo "Building {{app_name}} for release..."
     cargo build --release
     @echo "Built: {{bin_path}}"
+
+# Build optional macOS menu bar companion
+menubar-build:
+    swift build --package-path apps/localtable-menubar
+
+# Run optional macOS menu bar companion
+menubar:
+    swift run --package-path apps/localtable-menubar
 
 # Build and install to ~/.local/bin
 install: build
@@ -82,13 +94,13 @@ logs:
 qa: fmt lint test
     @echo "All checks passed ✓"
 
-# Regenerate skill reference docs
-update-skill-docs:
-    @chmod +x scripts/update-skill-docs.sh
-    @bash scripts/update-skill-docs.sh
+# Generate the CLI reference
+docs:
+    @chmod +x scripts/generate-docs.sh
+    @bash scripts/generate-docs.sh
 
 # Build, install, restart daemon
-deploy: restart-service update-skill-docs
+deploy: restart-service docs
     @echo "Deployed and running ✓"
 
 # Clean build artifacts

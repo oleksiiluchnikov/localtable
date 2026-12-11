@@ -6,6 +6,7 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node --test dist/test_transport.js",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -13,7 +14,6 @@
     "cache",
     "client"
   ],
-  "author": "Oleksii Luchnikov",
   "license": "MIT",
   "dependencies": {
     "msgpack-lite": "^0.1.26"

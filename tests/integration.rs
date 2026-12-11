@@ -4,7 +4,7 @@
 //! one AppState) and exercise both transports end-to-end. No real Airtable
 //! API calls are made — we only test the cache layer itself. Cache-miss paths
 //! that would hit the Airtable API are tested for correct 500 error propagation
-//! (fake API key).
+//! (no API key).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,12 +14,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
 use localtable::{
-    airtable::RateLimiter,
-    cache::CacheManager,
-    config::Config,
-    server::{http_server, unix_server, AppState},
+    adapters::{
+        airtable::Record,
+        http,
+        unix::{self, protocol::Request},
+    },
+    application::{build_cache_key, AppState, ParsedQueryParams},
     testing::test_config,
-    types::Request,
 };
 
 // ---------------------------------------------------------------------------
@@ -27,20 +28,7 @@ use localtable::{
 // ---------------------------------------------------------------------------
 
 fn make_state(dir: &std::path::Path) -> Arc<AppState> {
-    let config = test_config(dir);
-    let cache = Arc::new(CacheManager::new(config.clone()).unwrap());
-    let rate_limiter = Arc::new(RateLimiter::new(
-        config.global_rate_per_second,
-        config.per_base_rate_per_second,
-    ));
-    let airtable = Arc::new(
-        localtable::airtable::AirtableClient::new(config.api_key.clone(), rate_limiter).unwrap(),
-    );
-    Arc::new(AppState {
-        cache,
-        airtable,
-        config,
-    })
+    Arc::new(AppState::new(test_config(dir)).unwrap())
 }
 
 /// Spawn an HTTP server on a random free port; returns the base URL.
@@ -48,12 +36,8 @@ async fn spawn_http_server(state: Arc<AppState>) -> String {
     // Bind on port 0 to get an OS-assigned free port.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let config = test_config(state.config.cache_dir.as_path());
-
     tokio::spawn(async move {
-        http_server::start_with_listener(config, state, listener)
-            .await
-            .unwrap();
+        http::serve_listener(state, listener).await.unwrap();
     });
 
     // Give the server a moment to be ready.
@@ -63,12 +47,8 @@ async fn spawn_http_server(state: Arc<AppState>) -> String {
 
 /// Spawn a Unix socket server; returns the socket path.
 async fn spawn_unix_server(state: Arc<AppState>, socket_path: std::path::PathBuf) {
-    let config = Config {
-        socket_path: socket_path.clone(),
-        ..test_config(socket_path.parent().unwrap())
-    };
     tokio::spawn(async move {
-        unix_server::start_with_state(config, state).await.unwrap();
+        unix::serve(socket_path, state).await.unwrap();
     });
     tokio::time::sleep(Duration::from_millis(50)).await;
 }
@@ -86,9 +66,10 @@ async fn unix_round_trip(stream: &mut UnixStream, req: &Request) -> serde_json::
     let mut resp_buf = vec![0u8; resp_len];
     stream.read_exact(&mut resp_buf).await.unwrap();
 
-    let resp: localtable::types::Response = rmp_serde::from_slice(&resp_buf).unwrap();
+    let resp: localtable::adapters::unix::protocol::Response =
+        rmp_serde::from_slice(&resp_buf).unwrap();
     assert_eq!(resp.id, req.id, "Response ID must echo request ID");
-    resp.body
+    resp.body.into_json_value().unwrap()
 }
 
 /// Send an HTTP request; return (status_u16, body_json).
@@ -97,17 +78,6 @@ async fn http(
     method: &str,
     path: &str,
     body: Option<serde_json::Value>,
-) -> (u16, serde_json::Value) {
-    http_with_key(base_url, method, path, body, None).await
-}
-
-/// Like `http` but also sends an Authorization header when `api_key` is Some.
-async fn http_with_key(
-    base_url: &str,
-    method: &str,
-    path: &str,
-    body: Option<serde_json::Value>,
-    api_key: Option<&str>,
 ) -> (u16, serde_json::Value) {
     let client = reqwest::Client::new();
     let url = format!("{}{}", base_url, path);
@@ -118,9 +88,6 @@ async fn http_with_key(
         "DELETE" => client.delete(&url),
         _ => panic!("unsupported method"),
     };
-    if let Some(key) = api_key {
-        req = req.header("Authorization", format!("Bearer {}", key));
-    }
     if let Some(b) = body {
         req = req.json(&b);
     }
@@ -145,6 +112,22 @@ fn sample_records() -> serde_json::Value {
     ])
 }
 
+fn sample_airtable_records() -> Vec<Record> {
+    serde_json::from_value(sample_records()).expect("sample records should deserialize")
+}
+
+async fn seed_cached_variant(
+    state: &Arc<AppState>,
+    base_id: &str,
+    table_id: &str,
+    params: &ParsedQueryParams,
+    records: Vec<Record>,
+) {
+    let cache_key = build_cache_key(base_id, table_id, params);
+    let data = rmp_serde::to_vec(&records).expect("records should encode");
+    state.cache.set(cache_key, data, 3600).await.unwrap();
+}
+
 // ---------------------------------------------------------------------------
 // HTTP Transport Tests
 // ---------------------------------------------------------------------------
@@ -152,7 +135,7 @@ fn sample_records() -> serde_json::Value {
 #[tokio::test]
 async fn http_health_returns_ok() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (status, body) = http(&base, "GET", "/_local/health", None).await;
@@ -164,13 +147,13 @@ async fn http_health_returns_ok() {
 #[tokio::test]
 async fn http_stats_returns_valid_shape() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (status, body) = http(&base, "GET", "/_local/stats", None).await;
     assert_eq!(status, 200);
-    assert!(body["l1"].is_object(), "stats.l1 must be object");
-    assert!(body["l2"].is_object(), "stats.l2 must be object");
+    assert!(body["memory"].is_object(), "stats.memory must be object");
+    assert!(body["storage"].is_object(), "stats.storage must be object");
     assert!(body["hit_rate"].is_number());
     assert!(body["total_requests"].is_number());
 }
@@ -178,7 +161,7 @@ async fn http_stats_returns_valid_shape() {
 #[tokio::test]
 async fn http_post_then_get_roundtrip() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, b) = http(
@@ -199,6 +182,10 @@ async fn http_post_then_get_roundtrip() {
     assert_eq!(records.len(), 2);
     assert_eq!(records[0]["id"], "rec1");
     assert_eq!(records[1]["id"], "rec2");
+    assert!(
+        b2.get("offset").is_none(),
+        "Airtable omits offset on the final page; localtable must not emit null"
+    );
 }
 
 #[tokio::test]
@@ -206,7 +193,7 @@ async fn http_record_format_is_objects_not_arrays() {
     // Records stored via HTTP POST must come back as {id, fields, createdTime}
     // objects, never bare arrays — regression guard for wire format issue.
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     http(
@@ -236,9 +223,78 @@ async fn http_record_format_is_objects_not_arrays() {
 }
 
 #[tokio::test]
+async fn http_records_fields_projection_query_parses() {
+    let dir = TempDir::new().unwrap();
+
+    let state = make_state(dir.path());
+    let base = spawn_http_server(state.clone()).await;
+
+    let params = ParsedQueryParams::from_pairs(&[
+        ("fields[]".into(), "Name".into()),
+        ("fields[]".into(), "Status".into()),
+        ("returnFieldsByFieldId".into(), "1".into()),
+    ]);
+    seed_cached_variant(&state, "appQP", "tblQP", &params, sample_airtable_records()).await;
+
+    let (status, body) = http(
+        &base,
+        "GET",
+        "/v0/appQP/tblQP?fields%5B%5D=Name&fields%5B%5D=Status&returnFieldsByFieldId=1",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["records"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn http_records_sort_query_affects_cache_variant_selection() {
+    let dir = TempDir::new().unwrap();
+
+    let state = make_state(dir.path());
+    let base = spawn_http_server(state.clone()).await;
+
+    let asc_params = ParsedQueryParams::from_pairs(&[
+        ("sort[0][field]".into(), "Name".into()),
+        ("sort[0][direction]".into(), "asc".into()),
+    ]);
+    let desc_params = ParsedQueryParams::from_pairs(&[
+        ("sort[0][field]".into(), "Name".into()),
+        ("sort[0][direction]".into(), "desc".into()),
+    ]);
+
+    let asc_records = sample_airtable_records();
+    let mut desc_records = sample_airtable_records();
+    desc_records.reverse();
+
+    seed_cached_variant(&state, "appSORT", "tblSORT", &asc_params, asc_records).await;
+    seed_cached_variant(&state, "appSORT", "tblSORT", &desc_params, desc_records).await;
+
+    let (asc_status, asc_body) = http(
+        &base,
+        "GET",
+        "/v0/appSORT/tblSORT?sort%5B0%5D%5Bfield%5D=Name&sort%5B0%5D%5Bdirection%5D=asc",
+        None,
+    )
+    .await;
+    assert_eq!(asc_status, 200);
+    assert_eq!(asc_body["records"][0]["id"], "rec1");
+
+    let (desc_status, desc_body) = http(
+        &base,
+        "GET",
+        "/v0/appSORT/tblSORT?sort%5B0%5D%5Bfield%5D=Name&sort%5B0%5D%5Bdirection%5D=desc",
+        None,
+    )
+    .await;
+    assert_eq!(desc_status, 200);
+    assert_eq!(desc_body["records"][0]["id"], "rec2");
+}
+
+#[tokio::test]
 async fn http_delete_invalidates_cache() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     http(
@@ -265,15 +321,15 @@ async fn http_delete_invalidates_cache() {
     assert_eq!(s_del, 200);
     assert_eq!(b_del["success"], true);
 
-    // After delete, cache miss → API call with fake key → 500.
+    // After delete, cache miss → API call without credentials → 500.
     let (s2, _) = http(&base, "GET", "/v0/appDEL/tblDEL", None).await;
-    assert_eq!(s2, 500, "Cache miss with fake key must return 500");
+    assert_eq!(s2, 500, "Cache miss without credentials must return 500");
 }
 
 #[tokio::test]
 async fn http_clear_all_removes_all_entries() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     for table in &["tblA", "tblB"] {
@@ -306,7 +362,7 @@ async fn http_clear_all_removes_all_entries() {
 #[tokio::test]
 async fn http_clear_base_scope_only_removes_matching() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     for app in &["appALPHA", "appBETA"] {
@@ -339,7 +395,7 @@ async fn http_clear_base_scope_only_removes_matching() {
 #[tokio::test]
 async fn http_stats_counters_increment_after_hits() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     http(
@@ -361,8 +417,8 @@ async fn http_stats_counters_increment_after_hits() {
         "total_requests must be ≥ 3"
     );
     assert!(
-        stats["l1"]["hits"].as_u64().unwrap() >= 3,
-        "L1 hits must be ≥ 3"
+        stats["memory"]["hits"].as_u64().unwrap() >= 3,
+        "memory hits must be ≥ 3"
     );
     assert!(
         stats["hit_rate"].as_f64().unwrap() > 0.0,
@@ -371,13 +427,13 @@ async fn http_stats_counters_increment_after_hits() {
 }
 
 #[tokio::test]
-async fn http_cold_cache_fake_key_returns_500() {
+async fn http_cold_cache_without_credentials_returns_500() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(&base, "GET", "/v0/appCOLD/tblCOLD", None).await;
-    assert_eq!(s, 500, "Cold cache with fake API key must return 500");
+    assert_eq!(s, 500, "Cold cache with no API key must return 500");
 }
 
 // ---------------------------------------------------------------------------
@@ -387,7 +443,7 @@ async fn http_cold_cache_fake_key_returns_500() {
 #[tokio::test]
 async fn unix_health_roundtrip() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
 
@@ -409,7 +465,7 @@ async fn unix_health_roundtrip() {
 #[tokio::test]
 async fn unix_set_then_get_roundtrip() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -445,7 +501,7 @@ async fn unix_set_then_get_roundtrip() {
 #[tokio::test]
 async fn unix_record_ids_preserved() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -486,7 +542,7 @@ async fn unix_record_ids_preserved() {
 #[tokio::test]
 async fn unix_request_id_echoed() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -509,7 +565,8 @@ async fn unix_request_id_echoed() {
         let resp_len = u32::from_be_bytes(len_buf) as usize;
         let mut resp_buf = vec![0u8; resp_len];
         stream.read_exact(&mut resp_buf).await.unwrap();
-        let resp: localtable::types::Response = rmp_serde::from_slice(&resp_buf).unwrap();
+        let resp: localtable::adapters::unix::protocol::Response =
+            rmp_serde::from_slice(&resp_buf).unwrap();
 
         assert_eq!(resp.id, Some(id.to_string()), "ID must echo for {}", id);
     }
@@ -518,7 +575,7 @@ async fn unix_request_id_echoed() {
 #[tokio::test]
 async fn unix_multiple_requests_same_connection() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -562,7 +619,7 @@ async fn unix_large_payload_frame_reassembly() {
     // Store 500 records to produce a payload well over typical socket buffer sizes,
     // ensuring the server and client correctly handle multi-chunk reads.
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -616,7 +673,7 @@ async fn unix_large_payload_frame_reassembly() {
 #[tokio::test]
 async fn unix_stats_and_clear() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let sock = dir.path().join("test.sock");
     spawn_unix_server(make_state(dir.path()), sock.clone()).await;
     let mut stream = UnixStream::connect(&sock).await.unwrap();
@@ -632,7 +689,7 @@ async fn unix_stats_and_clear() {
         },
     )
     .await;
-    assert!(stats["l1"].is_object());
+    assert!(stats["memory"].is_object());
     assert!(stats["hit_rate"].is_number());
 
     let clear = unix_round_trip(
@@ -656,7 +713,7 @@ async fn unix_stats_and_clear() {
 #[tokio::test]
 async fn set_via_http_get_via_unix() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let state = make_state(dir.path());
     let sock = dir.path().join("test.sock");
     let base = spawn_http_server(state.clone()).await;
@@ -689,7 +746,7 @@ async fn set_via_http_get_via_unix() {
 #[tokio::test]
 async fn set_via_unix_get_via_http() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let state = make_state(dir.path());
     let sock = dir.path().join("test.sock");
     let base = spawn_http_server(state.clone()).await;
@@ -732,7 +789,7 @@ async fn set_via_unix_get_via_http() {
 #[tokio::test]
 async fn http_search_returns_matching_records() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     // Seed the cache.
@@ -762,9 +819,36 @@ async fn http_search_returns_matching_records() {
 }
 
 #[tokio::test]
+async fn http_search_fields_projection_query_parses() {
+    let dir = TempDir::new().unwrap();
+
+    let base = spawn_http_server(make_state(dir.path())).await;
+
+    http(
+        &base,
+        "POST",
+        "/_local/cache/bases/appSRCHF/tables/tblSRCHF",
+        Some(serde_json::json!({"records": sample_records(), "ttl": 3600})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (status, body) = http(
+        &base,
+        "GET",
+        "/_local/search/bases/appSRCHF/tables/tblSRCHF?q=alice&fields%5B%5D=Name&fields%5B%5D=Status",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["records"].as_array().unwrap().len(), 1);
+    assert_eq!(body["records"][0]["id"], "rec1");
+}
+
+#[tokio::test]
 async fn http_search_empty_query_returns_all() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     http(
@@ -795,7 +879,7 @@ async fn http_search_empty_query_returns_all() {
 #[tokio::test]
 async fn http_search_no_match_returns_empty_array() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     http(
@@ -826,7 +910,7 @@ async fn http_search_no_match_returns_empty_array() {
 #[tokio::test]
 async fn http_search_missing_q_returns_400() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -840,78 +924,13 @@ async fn http_search_missing_q_returns_400() {
 }
 
 // ---------------------------------------------------------------------------
-// Per-Request API Key Tests
+// CRUD Proxy Tests (missing credentials → daemon propagates error)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn http_api_key_header_forwarded_to_airtable() {
-    // When a per-request Authorization token is present the daemon should use it
-    // instead of the global key.  With a fake per-request key the Airtable API
-    // rejects the request with 401/403 — the daemon surfaces this as 500.
-    // The important thing is that the daemon does NOT return 400 "no API key".
+async fn http_create_record_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
-    let base = spawn_http_server(make_state(dir.path())).await;
 
-    let (s, _) = http_with_key(
-        &base,
-        "GET",
-        "/v0/appKEY/tblKEY",
-        None,
-        Some("patFAKE_PER_REQUEST_KEY"),
-    )
-    .await;
-    // Must not be 400 (missing key) or 200 (shouldn't be cached yet).
-    assert_ne!(s, 400, "per-request key must be accepted by daemon");
-    assert_eq!(
-        s, 500,
-        "fake per-request key must produce 500 (Airtable rejects it)"
-    );
-}
-
-#[tokio::test]
-async fn http_api_key_via_unix_header_forwarded() {
-    // Same check on the Unix socket transport: send a Request with a headers map.
-    let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
-    let sock = dir.path().join("test.sock");
-    spawn_unix_server(make_state(dir.path()), sock.clone()).await;
-    let mut stream = UnixStream::connect(&sock).await.unwrap();
-
-    let mut headers = std::collections::HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        "Bearer patFAKE_UNIX_KEY".to_string(),
-    );
-
-    let body = unix_round_trip(
-        &mut stream,
-        &Request {
-            id: Some("key1".into()),
-            method: "GET".into(),
-            path: "/v0/appKEYUNIX/tblKEYUNIX".into(),
-            body: None,
-            headers,
-        },
-    )
-    .await;
-    // daemon must attempt the Airtable fetch and return an error body (not panic / 400)
-    assert!(body.is_object(), "Response body must be JSON object");
-    assert!(
-        body["error"].is_string(),
-        "Must return error from Airtable: {:?}",
-        body
-    );
-}
-
-// ---------------------------------------------------------------------------
-// CRUD Proxy Tests (fake key → Airtable rejects → daemon propagates error)
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn http_create_record_with_fake_key_returns_error() {
-    let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -921,14 +940,14 @@ async fn http_create_record_with_fake_key_returns_error() {
         Some(serde_json::json!({"fields": {"Name": "Test"}})),
     )
     .await;
-    // Airtable rejects the fake key → daemon must NOT return 200.
-    assert_ne!(s, 200, "create with fake key must not succeed");
+    // Missing credentials prevent the upstream request → daemon must NOT return 200.
+    assert_ne!(s, 200, "create without credentials must not succeed");
 }
 
 #[tokio::test]
-async fn http_update_record_with_fake_key_returns_error() {
+async fn http_update_record_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -938,23 +957,23 @@ async fn http_update_record_with_fake_key_returns_error() {
         Some(serde_json::json!({"fields": {"Name": "Updated"}})),
     )
     .await;
-    assert_ne!(s, 200, "update with fake key must not succeed");
+    assert_ne!(s, 200, "update without credentials must not succeed");
 }
 
 #[tokio::test]
-async fn http_delete_airtable_record_with_fake_key_returns_error() {
+async fn http_delete_airtable_record_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(&base, "DELETE", "/v0/appCRUD/tblCRUD/recFAKE", None).await;
-    assert_ne!(s, 200, "delete with fake key must not succeed");
+    assert_ne!(s, 200, "delete without credentials must not succeed");
 }
 
 #[tokio::test]
-async fn http_batch_create_records_with_fake_key_returns_error() {
+async fn http_batch_create_records_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -966,13 +985,13 @@ async fn http_batch_create_records_with_fake_key_returns_error() {
         ),
     )
     .await;
-    assert_ne!(s, 200, "batch create with fake key must not succeed");
+    assert_ne!(s, 200, "batch create without credentials must not succeed");
 }
 
 #[tokio::test]
-async fn http_batch_update_records_with_fake_key_returns_error() {
+async fn http_batch_update_records_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -982,13 +1001,13 @@ async fn http_batch_update_records_with_fake_key_returns_error() {
         Some(serde_json::json!({"records": [{"id": "recFAKE", "fields": {"Name": "X"}}]})),
     )
     .await;
-    assert_ne!(s, 200, "batch update with fake key must not succeed");
+    assert_ne!(s, 200, "batch update without credentials must not succeed");
 }
 
 #[tokio::test]
 async fn http_create_record_with_options_payload_parses() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -1006,29 +1025,32 @@ async fn http_create_record_with_options_payload_parses() {
 }
 
 #[tokio::test]
-async fn http_get_single_record_with_fake_key_returns_error() {
+async fn http_get_single_record_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(&base, "GET", "/v0/appCRUD/tblCRUD/recFAKE", None).await;
-    assert_ne!(s, 200, "single-record read with fake key must not succeed");
+    assert_ne!(
+        s, 200,
+        "single-record read without credentials must not succeed"
+    );
 }
 
 #[tokio::test]
-async fn http_get_base_metadata_with_fake_key_returns_error() {
+async fn http_get_base_metadata_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(&base, "GET", "/v0/meta/bases/appCRUD", None).await;
-    assert_ne!(s, 200, "base metadata with fake key must not succeed");
+    assert_ne!(s, 200, "base metadata without credentials must not succeed");
 }
 
 #[tokio::test]
-async fn http_create_field_with_fake_key_returns_error() {
+async fn http_create_field_without_credentials_returns_error() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
+
     let base = spawn_http_server(make_state(dir.path())).await;
 
     let (s, _) = http(
@@ -1036,65 +1058,96 @@ async fn http_create_field_with_fake_key_returns_error() {
         "POST",
         "/v0/meta/bases/appCRUD/tables/tblCRUD/fields",
         Some(serde_json::json!({
-            "name": "Obsidian Link",
+            "name": "Reference URL",
             "type": "url",
             "description": "Link to the note"
         })),
     )
     .await;
-    assert_ne!(s, 200, "field creation with fake key must not succeed");
+    assert_ne!(
+        s, 200,
+        "field creation without credentials must not succeed"
+    );
 }
 
-// ---------------------------------------------------------------------------
-// Clear CLI Coherence Bug Test
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
-async fn clear_cli_bug_l1_survives_fs_delete() {
-    // Demonstrates the known bug: direct filesystem deletion of L2 leaves L1
-    // memory untouched. The fix is to use POST /clear (HTTP endpoint).
+async fn clear_cli_invalidates_memory_and_storage_through_the_daemon() {
     let dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(dir.path().join("bases")).unwrap();
     let state = make_state(dir.path());
     let base = spawn_http_server(state.clone()).await;
-
-    // Populate cache.
+    let port = base.rsplit(':').next().unwrap();
+    std::fs::write(dir.path().join("daemon.port"), port).unwrap();
     http(
         &base,
         "POST",
-        "/_local/cache/bases/appBUG/tables/tblBUG",
+        "/_local/cache/bases/appTEST/tables/tblTEST",
         Some(serde_json::json!({"records": sample_records(), "ttl": 3600})),
     )
     .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Simulate CLI `clear` bug: nuke L2 from the filesystem directly.
-    let bases_dir = dir.path().join("bases");
-    if bases_dir.exists() {
-        std::fs::remove_dir_all(&bases_dir).unwrap();
-        std::fs::create_dir_all(&bases_dir).unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_localtable"))
+        .args(["clear", "--scope", "all"])
+        .env_clear()
+        .env("HOME", dir.path())
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("LOCALTABLE_CACHE_DIR", dir.path())
+        .output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stats = state.cache.stats().await.unwrap();
+    assert_eq!(stats.memory.entries, 0);
+    assert_eq!(stats.storage.entries, 0);
+    let (status, _) = http(&base, "GET", "/v0/appTEST/tblTEST", None).await;
+    assert_eq!(status, 500, "The request must miss the cleared cache");
+}
+
+#[tokio::test]
+async fn table_invalidation_does_not_match_other_table_prefixes() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let base = spawn_http_server(state.clone()).await;
+    for table in ["tblA", "tblAB"] {
+        http(
+            &base,
+            "POST",
+            &format!("/_local/cache/bases/appTEST/tables/{table}"),
+            Some(serde_json::json!({"records": sample_records(), "ttl": 3600})),
+        )
+        .await;
     }
-
-    // BUG: L1 still serves the data.
-    let (s_bug, body_bug) = http(&base, "GET", "/v0/appBUG/tblBUG", None).await;
-    assert_eq!(s_bug, 200);
-    assert_eq!(body_bug["records"].as_array().unwrap().len(), 2);
-
-    // FIX: use POST /clear which clears both L1 and L2 via CacheManager.
-    let (s_fix, b_fix) = http(
+    let (status, body) = http(
         &base,
         "POST",
         "/_local/cache/clear",
-        Some(serde_json::json!({"scope": "all"})),
+        Some(serde_json::json!({"scope": "table:appTEST:tblA"})),
     )
     .await;
-    assert_eq!(s_fix, 200);
-    assert_eq!(b_fix["success"], true);
+    assert_eq!(status, 200);
+    assert_eq!(body["deleted_entries"], 1);
+    let (status, _) = http(&base, "GET", "/v0/appTEST/tblAB", None).await;
+    assert_eq!(status, 200);
+    let (status, _) = http(&base, "GET", "/v0/appTEST/tblA", None).await;
+    assert_eq!(status, 500);
+}
 
-    // Now the GET is a real cache miss.
-    let (s_after, _) = http(&base, "GET", "/v0/appBUG/tblBUG", None).await;
-    assert_eq!(
-        s_after, 500,
-        "After POST /clear, L1 must be empty → cache miss → 500"
-    );
+#[tokio::test]
+async fn invalid_scope_is_rejected_without_clearing_the_cache() {
+    let dir = TempDir::new().unwrap();
+    let state = make_state(dir.path());
+    let base = spawn_http_server(state.clone()).await;
+    state.cache.set("key".into(), vec![1], 60).await.unwrap();
+    let (status, _) = http(
+        &base,
+        "POST",
+        "/_local/cache/clear",
+        Some(serde_json::json!({"scope": "typo"})),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert!(state.cache.get("key").await.unwrap().is_some());
 }

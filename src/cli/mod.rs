@@ -1,11 +1,12 @@
 mod commands;
 mod maintenance;
 mod runtime;
+mod schema;
 mod service;
 
 use anyhow::Result;
 use clap::Parser;
-use tracing::{info, Level};
+use tracing::info;
 
 use commands::{Cli, Commands};
 
@@ -21,27 +22,20 @@ pub async fn run() -> Result<()> {
             info!("Starting HTTP server on port {}", port);
             runtime::start_http_only(port).await
         }
-        Commands::Status => maintenance::check_status().await,
+        Commands::Status { json } => maintenance::check_status(json).await,
         Commands::Stop => maintenance::stop_daemon().await,
         Commands::Clear { scope } => maintenance::clear_cache(&scope).await,
         Commands::Logs { follow } => maintenance::view_logs(follow).await,
         Commands::Install { write_secrets } => service::install_service(write_secrets),
         Commands::Uninstall => service::uninstall_service(),
+        Commands::Schema { command } => schema::run(command).await,
     }
 }
 
 fn init_tracing() {
-    let log_level = std::env::var("LOCALTABLE_LOG_LEVEL")
-        .or_else(|_| std::env::var("AIRTABLE_LOG_LEVEL"))
-        .unwrap_or_else(|_| "info".to_string());
-    let level = match log_level.as_str() {
-        "trace" => Level::TRACE,
-        "debug" => Level::DEBUG,
-        "info" => Level::INFO,
-        "warn" => Level::WARN,
-        "error" => Level::ERROR,
-        _ => Level::INFO,
-    };
-
-    tracing_subscriber::fmt().with_max_level(level).init();
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
+        )
+        .init();
 }

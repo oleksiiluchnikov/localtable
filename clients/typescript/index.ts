@@ -1,15 +1,6 @@
 /**
- * Localtable client — canonical TypeScript implementation.
- *
- * Transport strategy:
- *   1. Unix socket (primary) — length-prefixed MessagePack frames.
- *      macOS:  ~/Library/Caches/localtable/localtable.sock
- *      Linux:  ~/.cache/localtable/localtable.sock
- *   2. HTTP fallback — JSON over http://localhost:{port} if the socket is
- *      unavailable (e.g. inside a web Worker or on Windows).
- *
- * Works in: Neovim (via ts-node), Obsidian, Raycast, plain Node.js.
- * Version: 0.3.0
+ * Node.js client for the local cache daemon.
+ * Select a Unix socket or HTTP transport explicitly.
  */
 
 import * as net from "net";
@@ -23,9 +14,11 @@ import { join } from "path";
 // ---------------------------------------------------------------------------
 
 export interface CacheClientConfig {
+  /** Transport to use. Defaults to "unix"; failures are not replayed over HTTP. */
+  transport?: "unix" | "http";
   /** Unix socket path. Defaults to platform-appropriate path. */
   socketPath?: string;
-  /** HTTP fallback URL. Defaults to 'http://localhost:8899'. */
+  /** HTTP URL. Defaults to 'http://127.0.0.1:8899'. */
   httpUrl?: string;
   /** Request timeout in ms. Default: 5000. */
   timeout?: number;
@@ -58,11 +51,6 @@ export interface FetchOptions {
   maxRecords?: number;
   forceRefresh?: boolean;
   /**
-   * When true, bypass the daemon entirely and go straight to the HTTP fallback
-   * (useful for forcing a fresh Airtable API fetch or testing without a daemon).
-   */
-  skipDaemon?: boolean;
-  /**
    * When true, the daemon resolves multipleRecordLinks fields from raw record
    * IDs (["recXXX"]) to human-readable primary field values (["Alice","Bob"]).
    * Resolved results are cached separately from unresolved ones.
@@ -80,17 +68,11 @@ export interface MutationOptions {
   returnFieldsByFieldId?: boolean;
 }
 
-export interface CreateFieldPayload {
+export interface CreateFieldRequest {
   name: string;
   type: string;
   description?: string;
   options?: unknown;
-}
-
-export interface CreateResult {
-  id: string;
-  fields: Record<string, unknown>;
-  createdTime: string;
 }
 
 export interface BatchUpdateItem {
@@ -104,21 +86,17 @@ export interface AirtableRecord {
   createdTime: string;
 }
 
+export interface CacheTierStats {
+  hits: number;
+  misses: number;
+  size_bytes: number;
+  capacity_bytes: number;
+  entries: number;
+}
+
 export interface CacheStats {
-  l1: {
-    hits: number;
-    misses: number;
-    size_bytes: number;
-    capacity_bytes: number;
-    entries: number;
-  };
-  l2: {
-    hits: number;
-    misses: number;
-    size_bytes: number;
-    capacity_bytes: number;
-    entries: number;
-  };
+  memory: CacheTierStats;
+  storage: CacheTierStats;
   hit_rate: number;
   total_requests: number;
 }
@@ -141,7 +119,7 @@ interface SearchResponse {
 }
 
 interface RecordsResponse {
-  records?: unknown[];
+  records: unknown[];
 }
 
 interface ErrorBody {
@@ -155,7 +133,6 @@ interface SocketResponse {
 }
 
 interface RequestOptions {
-  skipDaemon?: boolean;
   headers?: Record<string, string>;
 }
 
@@ -173,7 +150,7 @@ export class Localtable {
   >();
   private readBuffer = Buffer.alloc(0);
 
-  // Time-based availability cache (from obsidian-airtable pattern).
+  // Cache the last health-check result.
   // null = not yet checked; boolean = last result; _availableAt = when checked.
   private _available: boolean | null = null;
   private _availableAt = 0;
@@ -181,7 +158,8 @@ export class Localtable {
   constructor(config: CacheClientConfig = {}) {
     this.config = {
       socketPath: config.socketPath ?? Localtable.defaultSocketPath(),
-      httpUrl: config.httpUrl ?? "http://localhost:8899",
+      httpUrl: config.httpUrl ?? "http://127.0.0.1:8899",
+      transport: config.transport ?? "unix",
       timeout: config.timeout ?? 5000,
       debug: config.debug ?? false,
       availableTtl: config.availableTtl ?? 60_000,
@@ -245,7 +223,7 @@ export class Localtable {
     const fullPath = qs.toString() ? `${path}?${qs}` : path;
     const headers: Record<string, string> = {};
     if (options.forceRefresh) {
-      headers["X-Localtable-Cache-Control"] = "bypass";
+      headers["X-Localtable-Cache-Control"] = "refresh";
     }
     if (options.resolveLinks) {
       headers["X-Localtable-Resolve-Links"] = "true";
@@ -254,12 +232,10 @@ export class Localtable {
       "GET",
       fullPath,
       undefined,
-      { skipDaemon: options.skipDaemon, headers },
+      { headers },
     ));
 
-    // Normalize — daemon may return [id, fields, createdTime] arrays over
-    // the MessagePack path or {id, fields, createdTime} objects over HTTP.
-    return (response.records ?? []).map(normalizeRecord);
+    return (response.records ?? []).map(parseRecord);
   }
 
   /** Store records in cache. */
@@ -325,7 +301,7 @@ export class Localtable {
     const path = `/_local/search/bases/${baseId}/tables/${tableId}?${qs}`;
     const response = parseSearchResponse(await this.request("GET", path));
     return {
-      records: (response.records ?? []).map(normalizeRecord),
+      records: (response.records ?? []).map(parseRecord),
       total: response.total ?? 0,
       query: response.query ?? query,
     };
@@ -346,7 +322,7 @@ export class Localtable {
   ): Promise<AirtableRecord> {
     const path = `/v0/${baseId}/${tableId}`;
     const response = await this.request("POST", path, { fields, ...options });
-    return normalizeRecord(response);
+    return parseRecord(response);
   }
 
   /**
@@ -364,7 +340,7 @@ export class Localtable {
       records: fieldsList.map((fields) => ({ fields })),
       ...options,
     }));
-    return (response.records ?? []).map(normalizeRecord);
+    return (response.records ?? []).map(parseRecord);
   }
 
   /** Fetch a single Airtable record by ID via the daemon proxy. */
@@ -374,7 +350,7 @@ export class Localtable {
     recordId: string,
   ): Promise<AirtableRecord> {
     const path = `/v0/${baseId}/${tableId}/${recordId}`;
-    return normalizeRecord(await this.request("GET", path));
+    return parseRecord(await this.request("GET", path));
   }
 
   /** Update a record (PATCH — partial field update). */
@@ -387,7 +363,7 @@ export class Localtable {
   ): Promise<AirtableRecord> {
     const path = `/v0/${baseId}/${tableId}/${recordId}`;
     const response = await this.request("PATCH", path, { fields, ...options });
-    return normalizeRecord(response);
+    return parseRecord(response);
   }
 
   /**
@@ -405,7 +381,7 @@ export class Localtable {
       records: updates,
       ...options,
     }));
-    return (response.records ?? []).map(normalizeRecord);
+    return (response.records ?? []).map(parseRecord);
   }
 
   /** Delete a record by ID. */
@@ -422,7 +398,7 @@ export class Localtable {
   async createField(
     baseId: string,
     tableId: string,
-    payload: CreateFieldPayload,
+    payload: CreateFieldRequest,
   ): Promise<Record<string, unknown>> {
     return parseObjectResponse(
       await this.request("POST", `/v0/meta/bases/${baseId}/tables/${tableId}/fields`, payload),
@@ -452,25 +428,10 @@ export class Localtable {
     body?: unknown,
     options?: RequestOptions,
   ): Promise<unknown> {
-    // skipDaemon: bypass socket entirely, go straight to HTTP fallback.
-    if (!options?.skipDaemon && typeof net.createConnection === "function") {
-      try {
-        return await this.requestViaSocket(method, path, body, options?.headers);
-      } catch (socketErr: unknown) {
-        if (this.config.debug) {
-          console.debug(
-            "[localtable] socket error, falling back to HTTP:",
-            socketErr,
-          );
-        }
-        if (this.socket) {
-          this.socket.destroy();
-          this.socket = null;
-        }
-      }
-    }
-
-    return this.requestViaHttp(method, path, body, options?.headers);
+    // A transport error may arrive after a mutation. Never replay on another transport.
+    return this.config.transport === "http"
+      ? this.requestViaHttp(method, path, body, options?.headers)
+      : this.requestViaSocket(method, path, body, options?.headers);
   }
 
   // ---- Unix socket -------------------------------------------------------
@@ -618,7 +579,7 @@ export class Localtable {
     }
   }
 
-  // ---- HTTP fallback -----------------------------------------------------
+  // ---- HTTP -----------------------------------------------------
 
   private async requestViaHttp(
     method: string,
@@ -684,37 +645,21 @@ export class Localtable {
 }
 
 // ---------------------------------------------------------------------------
-// Wire-format normalization helper
+// Response parsing
 // ---------------------------------------------------------------------------
 
-/**
- * The daemon may serialize records as [id, fields, createdTime] arrays (from
- * the MessagePack path) or as {id, fields, createdTime} objects (from the HTTP
- * path). Always normalize to the object form so callers get a consistent shape.
- */
-function normalizeRecord(rec: unknown): AirtableRecord {
-  if (Array.isArray(rec)) {
-    return {
-      id: String(rec[0] ?? ""),
-      fields: toRecordFields(rec[1]),
-      createdTime: String(rec[2] ?? ""),
-    };
+function parseRecord(value: unknown): AirtableRecord {
+  if (!isAirtableRecord(value)) {
+    throw new Error("Invalid record response");
   }
-  if (isAirtableRecord(rec)) {
-    return rec;
-  }
-  return {
-    id: "",
-    fields: {},
-    createdTime: "",
-  };
+  return value;
 }
 
 function getRecordsResponse(value: unknown): RecordsResponse {
-  if (isObject(value)) {
-    return value;
+  if (!isObject(value) || !Array.isArray(value.records)) {
+    throw new Error("Invalid records response");
   }
-  return {};
+  return { records: value.records };
 }
 
 function parseHealthResponse(value: unknown): HealthResponse {
@@ -751,18 +696,18 @@ function parseSearchResponse(value: unknown): SearchResponse {
 }
 
 function parseCacheStats(value: unknown): CacheStats {
-  if (!isObject(value) || !isObject(value.l1) || !isObject(value.l2)) {
+  if (!isObject(value) || !isObject(value.memory) || !isObject(value.storage)) {
     throw new Error("Invalid cache stats response");
   }
   return {
-    l1: parseTierStats(value.l1),
-    l2: parseTierStats(value.l2),
+    memory: parseTierStats(value.memory),
+    storage: parseTierStats(value.storage),
     hit_rate: toNumber(value.hit_rate),
     total_requests: toNumber(value.total_requests),
   };
 }
 
-function parseTierStats(value: Record<string, unknown>): CacheStats["l1"] {
+function parseTierStats(value: Record<string, unknown>): CacheTierStats {
   return {
     hits: toNumber(value.hits),
     misses: toNumber(value.misses),
@@ -784,10 +729,6 @@ function getErrorMessage(value: unknown): string {
     return value.error;
   }
   return "Request failed";
-}
-
-function toRecordFields(value: unknown): Record<string, unknown> {
-  return isObject(value) ? value : {};
 }
 
 function isAirtableRecord(value: unknown): value is AirtableRecord {

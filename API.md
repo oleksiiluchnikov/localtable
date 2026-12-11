@@ -1,93 +1,61 @@
-# API Overview
+# API
 
-`localtable` exposes two local transports over the same daemon:
+Experimental; routes and payloads may change without compatibility support.
 
-- an HTTP API bound to `127.0.0.1`
-- a Unix socket transport used by local clients such as the Lua client
+HTTP binds to `127.0.0.1` (default port `8899`). The Unix socket uses the same
+paths and application operations.
 
-The HTTP API is the easiest public integration point.
+## Airtable operations
 
-## Authentication
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/v0/{base}/{table}` | Cached record list |
+| POST | `/v0/{base}/{table}` | Create records |
+| PATCH | `/v0/{base}/{table}` | Update records |
+| GET, PATCH, DELETE | `/v0/{base}/{table}/{record}` | Single record |
+| GET | `/v0/meta/bases/{base}` | Base metadata |
+| GET | `/v0/meta/bases/{base}/tables` | Schema |
+| POST | `/v0/meta/bases/{base}/tables/{table}/fields` | Create field |
 
-You can authenticate in either of two ways:
+These routes use Airtable field and query names. List reads follow pagination
+when filling the cache.
 
-- set a global `AIRTABLE_API_KEY` for the daemon process
-- send `Authorization: Bearer <token>` per request
+Provide `Authorization: Bearer <token>` per request or configure the daemon's
+`AIRTABLE_API_KEY`. The cache is shared across local callers; authorization
+tokens are not cache namespaces.
 
-Per-request credentials are preferred when multiple local consumers may use different Airtable tokens. For organization-managed setups, prefer OAuth or service accounts where available.
+Local read controls:
 
-## Public Surface
+- `X-Localtable-Cache-Control: refresh`: fetch rather than read cached records.
+- `X-Localtable-Resolve-Links: true`: resolve linked record labels.
 
-The public API has two layers:
+## Cache operations
 
-- Airtable-compatible routes under `/v0/...`
-- local daemon-only extensions under `/_local/...`
+| Method | Path | Operation |
+| --- | --- | --- |
+| GET | `/_local/health` | Health |
+| GET | `/_local/stats` | Memory and storage statistics |
+| POST | `/_local/cache/clear` | Clear a scope |
+| POST, DELETE | `/_local/cache/bases/{base}/tables/{table}` | Seed or remove a record-list entry |
+| GET | `/_local/search/bases/{base}/tables/{table}?q={text}` | Search record fields |
 
-Today the daemon covers these Airtable-adjacent operations:
+Clear accepts `{"scope":"all"}`, `base:<id>` or `table:<base>:<table>`.
+An invalid scope is rejected. Successful record mutations invalidate that
+table's cached variants. Cache clear must go through the running daemon,
+not filesystem deletion.
 
-- cached record reads
-- server-side search over cached records
-- schema reads
-- base metadata reads
-- single-record reads
-- create, batch create, update, batch update, and delete record writes
-- field creation via Airtable Meta API
-- local cache clear, health, stats, and search endpoints
+Statistics contain `memory` and `storage` objects with `hits`, `misses`,
+`size_bytes`, `capacity_bytes` and `entries`, plus `hit_rate` and
+`total_requests`.
 
-## Compatibility Model
+Successful operations return 200. Invalid requests generally return 400,
+unknown routes 404, and upstream/internal failures 500. HTTP errors may be
+plain text or framework-generated bodies; the Unix response carries an
+`error` field. These are not stable error contracts.
 
-The intended shape is:
+## Unix socket
 
-- use `/v0/...` when you want a local Airtable boundary that looks like Airtable
-- use `/_local/...` when you need daemon-only capabilities like cache inspection, explicit invalidation, or local search
-
-`localtable` is not a byte-for-byte clone of every Airtable endpoint, but the primary integration surface is designed to be Airtable-like rather than daemon-specific.
-
-## Cache Semantics
-
-- read endpoints populate the cache on miss
-- write-through endpoints invalidate the affected table cache on success
-- schema and base metadata are cached separately in memory
-
-## Error Model
-
-At the HTTP boundary the daemon currently uses a simple error model:
-
-- `200` for successful reads, writes, and management operations
-- `400` for malformed routes or malformed request payloads
-- `404` for unknown routes
-- `500` for Airtable failures, missing credentials on a request that needs Airtable, or other internal/upstream failures
-
-Error responses are JSON objects with an `error` string. Some paths also include a `code` field.
-
-If you are writing a production client, treat `500` responses as retryable or inspectable daemon/upstream failures, not as proof that Airtable itself is down.
-
-## Transports
-
-### HTTP
-
-Use HTTP if you are writing a script, plugin, desktop extension, or any local app that can talk to `127.0.0.1`.
-
-- `/v0/...` = Airtable-compatible local API
-- `/_local/...` = daemon features
-
-See the generated route reference in `docs/http-api-reference.md`.
-
-### Unix Socket
-
-Use the Unix socket only when you need the local MessagePack transport directly.
-
-See `clients/lua/cache_client.lua` for a working reference implementation.
-
-## Generated Public References
-
-- `docs/http-api-reference.md`
-- `docs/cli-reference.md`
-
-These are generated from the local binary by `scripts/update-skill-docs.sh`.
-
-## Stability Guidance
-
-The daemon is designed as a local tooling boundary. The generated references are the most accurate source for the current public surface.
-
-Airtable is a trademark of Airtable, Inc. This project is an independent local integration tool and is not affiliated with or endorsed by Airtable.
+Each message is a four-byte big-endian length followed by MessagePack.
+Requests contain `id`, `method`, `path`, optional `body` and `headers`.
+Responses contain `id`, `status` and `body`.
+See `src/adapters/unix/protocol.rs` and the clients for the current encoding.

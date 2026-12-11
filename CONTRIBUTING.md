@@ -1,62 +1,23 @@
 # Contributing
 
-Thanks for contributing to `localtable`.
+This is an experimental product; there is no backward-compatibility policy.
+Prefer established domain terms and the smallest implementation needed now.
+See [AGENTS.md](AGENTS.md) and [Architecture](ARCHITECTURE.md) for boundaries.
 
-## Development Setup
+## Checks
 
-```bash
-cargo build
-cd clients/typescript && npm install && cd ../..
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd clients/typescript && npm ci && npm test
 ```
 
-If you want to use the local binary for docs generation or manual testing:
+Run the core alone with `cargo test -p localtable-core`. Its tests do not need
+a filesystem, credentials, or network services.
 
-```bash
-cargo build --release
-mkdir -p "$HOME/.local/bin"
-cp target/release/localtable "$HOME/.local/bin/localtable"
-```
+Keep the clients and docs consistent with breaking changes. Do not keep aliases
+or old cache formats. `just docs` generates a CLI reference in this repository.
 
-## Common Commands
-
-```bash
-just fmt
-just lint
-just test
-just qa
-just update-skill-docs
-```
-
-## Public Surface Changes
-
-If you change the CLI or HTTP API:
-
-1. update the implementation
-2. regenerate the public references with `just update-skill-docs`
-3. make sure `README.md`, `API.md`, and `ARCHITECTURE.md` still describe the current behavior
-
-## Coding Guidelines
-
-- keep public boundaries explicit and typed
-- prefer transport-thin route handlers over business logic in adapters
-- keep implementation details behind focused modules
-- add or update tests for behavior changes
-
-## Before Opening A PR
-
-Run:
-
-```bash
-just qa
-```
-
-If you changed the TypeScript client, also run:
-
-```bash
-cd clients/typescript
-npm run build
-```
-
-## Commit Style
-
-Conventional Commits are preferred.
+Build the optional macOS companion with
+`swift build --package-path apps/localtable-menubar` when changing it.

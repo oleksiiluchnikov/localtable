@@ -1,92 +1,53 @@
 # Architecture
 
-## Overview
+## Core
 
-`localtable` is a local Rust daemon that centralizes Airtable access for multiple local clients.
+`localtable-core` in `crates/core` contains:
 
-It combines:
+- `CacheEntry`: key, bytes, creation time and TTL.
+- `Cache<S>`: bounded LRU memory cache backed by a `Storage` implementation.
+- `Storage`: get, set, delete, clear by prefix and statistics.
+- `CacheStats` / `TierStats`: memory and storage metrics.
 
-- a shared Airtable HTTP client
-- a two-tier cache
-- a rate limiter
-- an HTTP server
-- a Unix socket server
+Keys and values are opaque. The core has no knowledge of Airtable, tables,
+HTTP, MessagePack, directories, credentials or daemon configuration.
+It depends only on `anyhow`, `lru`, `serde` and Tokio synchronization.
+Its tests use an in-memory storage implementation.
 
-## Main Components
+Expired entries are misses. Refresh-ahead checks only still-valid entries.
+Storage writes complete before `set` returns; mutations are serialized against
+reads so pending cache operations cannot restore invalidated entries.
 
-### CLI
+## Adapters
 
-The CLI lives in `src/cli/` and is split into:
+`src/adapters` contains concrete integrations:
 
-- `commands.rs` - public command surface
-- `runtime.rs` - daemon and HTTP startup flows
-- `maintenance.rs` - status, stop, clear, and logs helpers
-- `service.rs` - macOS `launchd` install/uninstall helpers
+- `file_storage.rs`: MessagePack files addressed by a full key hash, atomic
+  replacement, prefix deletion and disk capacity enforcement. File paths do
+  not interpret provider IDs. Cache formats are disposable, not migrated.
+- `airtable/`: Airtable record types, requests, pagination, schema, and rate
+  limiting. `discovery/` derives table/field summaries and relationships from
+  schemas, with optional user-supplied annotations.
+- `http/`: Axum routes and HTTP parsing.
+- `unix/`: framed MessagePack protocol, route parsing and request dispatch.
+- `query.rs`: query-string decoding shared by the transports.
 
-### Server Layer
+The transports share application operations, not a transport-dependent core.
 
-The server layer lives in `src/server/`.
+## Application
 
-- `app_state.rs` builds shared runtime state
-- `http_server.rs` wires the Axum router
-- `http_routes.rs` handles HTTP boundary parsing
-- `request_dispatch.rs` provides Unix socket request parity
-- `cache_service.rs` owns cached read/search behavior
-- `crud_service.rs` owns write-through record operations
-- `metadata_service.rs` owns schema, base metadata, and field creation
-- `query_params.rs` parses and normalizes route/query contracts
+`src/application/app_state.rs` composes the cache, file storage, rate limiter,
+and Airtable client from configuration.
+Other application modules handle cached reads, record mutations, metadata,
+query parameters and table-scoped invalidation. Provider-specific operations
+stay here or in the Airtable adapter; they are not a generic database contract.
 
-The intent is transport-thin adapters over shared services.
+`src/config.rs` loads environment and TOML configuration.
+`src/cli` starts the daemon and implements local commands.
+Logging uses `tracing`; the CLI installs the subscriber.
 
-### Airtable Layer
+## Scope
 
-The Airtable integration lives in `src/airtable/`.
-
-- `client.rs` owns shared client state and request plumbing
-- `schema.rs` owns schema fetch and link-resolution helpers
-- `metadata.rs` owns base metadata, field creation, and single-record fetches
-- `write_api.rs` owns write-through record mutations
-- `types.rs` owns Airtable-facing request option types
-
-### Cache Layer
-
-The cache layer lives in `src/cache/`.
-
-- `manager.rs` coordinates L1 and L2 behavior
-- `lru.rs` provides in-memory caching
-- `storage.rs` provides disk storage and cache scanning logic
-
-## Request Flow
-
-### Cached Read
-
-1. client calls HTTP or Unix transport
-2. server parses route and query params
-3. cache service builds a cache key
-4. cache returns data on hit, or Airtable fetch runs on miss
-5. successful miss result is stored back into cache
-
-### Write-Through Mutation
-
-1. client sends write payload to `/v0/...`
-2. server validates payload and options
-3. Airtable write executes
-4. related table cache is invalidated
-5. daemon returns Airtable response payload
-
-## Security Model
-
-- HTTP binds to localhost only
-- Unix socket is local-only
-- local service install stores secrets in a user-only file on macOS when requested
-- per-request Airtable keys are forwarded only for the life of the request
-
-## Public Boundaries
-
-For public users, the important boundaries are:
-
-- CLI commands in `src/cli/commands.rs`
-- generated CLI reference in `docs/cli-reference.md`
-- HTTP routes in `docs/http-api-reference.md`
-
-Those are the intended entry points. Internal module layout may evolve.
+This is an experimental single-daemon cache for trusted local clients.
+There is no compatibility layer, cache migration, tenant isolation or plugin
+registry. Add boundaries when a concrete integration needs them.

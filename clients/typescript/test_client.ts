@@ -33,7 +33,8 @@ async function test(name: string, fn: () => Promise<void>): Promise<void> {
     console.log('PASS');
   } catch (err: unknown) {
     failed++;
-    console.log(`FAIL: ${err instanceof Error ? err.message : String(err)}`);
+    const detail = err instanceof Error ? err.toString() : String(err);
+    console.log(`FAIL: ${detail}`);
   }
 }
 
@@ -71,8 +72,8 @@ async function main(): Promise<void> {
     const s = await cache.getStats();
     assert(typeof s.total_requests === 'number', `Expected number, got ${typeof s.total_requests}`);
     assert(typeof s.hit_rate === 'number', 'Expected hit_rate number');
-    assert(s.l1 !== undefined, 'Expected l1 stats');
-    assert(s.l2 !== undefined, 'Expected l2 stats');
+    assert(s.memory !== undefined, 'Expected memory stats');
+    assert(s.storage !== undefined, 'Expected storage stats');
   });
 
   // 4. setRecords
@@ -82,8 +83,6 @@ async function main(): Promise<void> {
 
   // 5. getRecords (cache hit)
   await test('getRecords() returns previously stored records', async () => {
-    // Small delay for async L2 write
-    await new Promise(r => setTimeout(r, 60));
     const records = await cache.getRecords(BASE_ID, TABLE_ID);
     assert(records.length === 2, `Expected 2 records, got ${records.length}`);
     assert(records[0].id === 'rec1', `Expected rec1, got ${records[0].id}`);
@@ -91,10 +90,8 @@ async function main(): Promise<void> {
     assert(records[0].fields.Name === 'Alice', 'Expected Name=Alice');
   });
 
-  // 6. Record normalization — store array-format, read back as objects
-  await test('normalizes array-format records to objects', async () => {
-    // The daemon's Unix path returns object-format already; this tests the
-    // normalizeRecord helper is robust for both inputs.
+  // 6. Record shape
+  await test('returns object-format records', async () => {
     const records = await cache.getRecords(BASE_ID, TABLE_ID);
     for (const r of records) {
       assert(typeof r.id === 'string',    `id should be string, got ${typeof r.id}`);
@@ -121,30 +118,23 @@ async function main(): Promise<void> {
       { id: 'recF1', fields: { Name: 'Carol', Score: 99, Notes: 'extra' }, createdTime: '2024-01-01T00:00:00.000Z' },
     ];
     await cache.setRecords(BASE_ID, TABLE_ID, richRecords, 3600);
-    await new Promise(r => setTimeout(r, 60));
-
-    // The daemon ignores fields[] server-side projection for manually-stored data,
-    // but we can verify the client constructs the path correctly (no throw).
-    const records = await cache.getRecords(BASE_ID, TABLE_ID, { fields: ['Name', 'Score'] });
-    assert(records.length >= 1, `Expected at least 1 record, got ${records.length}`);
-    // Normalize check
-    for (const r of records) {
-      assert(typeof r.id === 'string', 'id should be string');
-      assert(typeof r.fields === 'object', 'fields should be object');
+    // Projection is a distinct cache key. With no upstream credentials the
+    // unseeded variant must fail, rather than returning the unprojected entry.
+    let missed = false;
+    try {
+      await cache.getRecords(BASE_ID, TABLE_ID, { fields: ['Name', 'Score'] });
+    } catch {
+      missed = true;
     }
+    assert(missed, 'Expected a cache miss for the unseeded projection');
   });
 
-  // 10. skipDaemon
-  await test('skipDaemon bypasses socket, falls back to HTTP', async () => {
-    // skipDaemon means: skip Unix socket, try HTTP endpoint (http://localhost:8899).
-    // The HTTP endpoint is the daemon's own HTTP interface — still works if daemon is up.
-    // If daemon is not up this test is expected to fail; we just check the flag is accepted.
-    try {
-      await cache.getRecords(BASE_ID, TABLE_ID, { skipDaemon: true });
-      // Either succeeded (daemon HTTP up) or threw — both acceptable paths
-    } catch {
-      // HTTP fallback failed (daemon not on HTTP port) — that's fine for a unit smoke test
-    }
+  // 10. Explicit HTTP transport
+  await test('HTTP transport reads the same cache', async () => {
+    const http = new Localtable({ transport: "http" });
+    const records = await http.getRecords(BASE_ID, TABLE_ID);
+    assert(records.length === 1, 'Expected the seeded record over HTTP');
+    http.close();
   });
 
   // 11. isAvailable returns consistent result (TTL cache)

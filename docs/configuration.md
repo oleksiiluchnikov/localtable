@@ -1,46 +1,56 @@
 # Configuration
 
-## Environment Variables
+The current configuration is experimental. Unknown TOML fields are rejected.
 
-- `AIRTABLE_API_KEY` - optional global Airtable access token for self-managed local use
-- `LOCALTABLE_CACHE_DIR` - override the platform cache directory
-- `LOCALTABLE_LOG_LEVEL` - `trace`, `debug`, `info`, `warn`, or `error`
+## Environment
 
-## Default Directories
+- `AIRTABLE_API_KEY`: optional default Airtable token. Requests can also supply
+  `Authorization: Bearer <token>` directly.
+- `LOCALTABLE_CACHE_DIR`: cache directory override.
+- `RUST_LOG`: standard tracing filter, for example `info` or `localtable=debug`.
 
-The daemon uses platform cache/config directories via the `dirs` crate.
+Tokens are not accepted in or serialized to `config.toml`.
 
-- cache dir: `dirs::cache_dir()/localtable`
-- config dir: `dirs::config_dir()/localtable`
+## TOML
 
-Typical locations:
-
-- `macOS` cache: `~/Library/Caches/localtable`
-- `macOS` config: `~/Library/Application Support/localtable`
-- `Linux` cache: `${XDG_CACHE_HOME:-~/.cache}/localtable`
-- `Linux` config: `${XDG_CONFIG_HOME:-~/.config}/localtable`
-
-## Config File
-
-Create `config.toml` in the platform config directory to customize cache sizes, TTLs, or rate limits.
-
-Example:
+Place `config.toml` in the platform configuration directory under `localtable`:
 
 ```toml
 port = 8899
-l1_max_size_mb = 50
-l2_max_size_mb = 500
+memory_capacity_mb = 50
+disk_capacity_mb = 500
 default_ttl_seconds = 3600
 global_rate_per_second = 10
 per_base_rate_per_second = 5
-stale_while_revalidate = true
-revalidate_threshold = 0.5
+refresh_ahead = true
+refresh_threshold = 0.5
+
+[table_ttls]
+"appXXXXXXXXXXXXXX:tblYYYYYYYYYYYYYY" = 300
 ```
 
-## Service Install Note
+Refresh-ahead refetches still-valid entries in the background after the
+configured fraction of their TTL has elapsed. Expired entries are misses.
 
-Normal daemon operation does not persist per-request Airtable credentials.
+## Files
 
-On macOS, `localtable install --write-secrets` writes the current `AIRTABLE_API_KEY` from your environment into a local user-only secrets file so `launchd` can start the daemon later. The file is created in the platform config directory with `0600` permissions.
+The daemon uses `dirs::cache_dir()/localtable` and
+`dirs::config_dir()/localtable`. On macOS these normally live under
+`~/Library/Caches` and `~/Library/Application Support`; on Linux they follow XDG
+directories.
 
-If you do not want that behavior, run `localtable install` without `--write-secrets`, or run the daemon manually and provide credentials via environment variable or request header.
+Runtime paths are resolved at startup. `cache_dir`, `socket_path`, and
+`log_path` are not TOML settings; use `LOCALTABLE_CACHE_DIR` to change the cache
+directory.
+
+The socket is `localtable.sock` in the cache directory. File-cache entries live
+in a private owner-only `entries/` directory (`0700`) and use hashed filenames.
+Cached payloads are stored unencrypted on disk (relying on OS full-disk
+encryption), are disposable, and can be purged at any time with
+`localtable clear`.
+
+On macOS, `localtable install --write-secrets` writes the current
+`AIRTABLE_API_KEY` to a mode-0600 secrets file for `launchd`. Without that flag
+the installer does not write a token. The `launchd` service captures output in
+`/tmp/localtable.stdout.log` and `/tmp/localtable.stderr.log`; foreground
+logging writes to standard output.

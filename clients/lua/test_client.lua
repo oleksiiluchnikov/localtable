@@ -140,6 +140,8 @@ end
 -- Tests
 -- ---------------------------------------------------------------------------
 
+cache.setup({})
+
 print("\nlocaltable Lua client smoke tests")
 print("======================================")
 print("Socket: " .. cache.config.socket_path)
@@ -197,10 +199,6 @@ end)
 
 -- 4. Get records (should be a cache hit now)
 async_test("get_records returns previously stored records", function(done)
-  -- Small delay to ensure L2 async write has completed
-  local timer = uv.new_timer()
-  timer:start(60, 0, function()
-    timer:close()
     cache.get_records(BASE_ID, TABLE_ID, {}, function(records, err)
       if err then
         done(false, err)
@@ -214,7 +212,6 @@ async_test("get_records returns previously stored records", function(done)
         done(true)
       end
     end)
-  end)
 end)
 
 -- 5. Invalidate (DELETE)
@@ -270,13 +267,13 @@ async_test("get_records returns map-format records (not arrays)", function(done)
   end)
 end)
 
--- 8. fields[] query param accepted without error
-async_test("get_records with fields option does not error", function(done)
-  cache.get_records(BASE_ID, TABLE_ID, { fields = { "Name", "Score" } }, function(records, err)
+-- 8. fields[] query param uses a distinct cache key
+async_test("get_records with unseeded fields[] misses cache cleanly", function(done)
+  cache.get_records(BASE_ID, TABLE_ID, { fields = { "Name", "Score" } }, function(_records, err)
     if err then
-      done(false, err)
-    else
       done(true)
+    else
+      done(false, "expected cache miss for unseeded fields[] projection")
     end
   end)
 end)

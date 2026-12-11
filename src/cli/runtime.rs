@@ -3,8 +3,9 @@ use std::sync::Arc;
 use tracing::{info, warn};
 
 use localtable::{
+    adapters::{http, unix},
+    application::AppState,
     config::Config,
-    server::{http_server, unix_server, AppState},
 };
 
 pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
@@ -25,11 +26,11 @@ pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
     let http_state = state.clone();
-    let http_config = config.clone();
+
     let mut http_shutdown = shutdown_tx.subscribe();
     let http_handle = tokio::spawn(async move {
         tokio::select! {
-            result = http_server::start_with_state(http_config, http_state, port) => {
+            result = http::serve(http_state, port) => {
                 if let Err(error) = result {
                     tracing::error!("HTTP server error: {}", error);
                 }
@@ -45,7 +46,7 @@ pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
     let mut unix_shutdown = shutdown_tx.subscribe();
     let mut unix_handle = tokio::spawn(async move {
         tokio::select! {
-            result = unix_server::start_with_state(unix_config, unix_state) => {
+            result = unix::serve(unix_config.socket_path, unix_state) => {
                 if let Err(error) = result {
                     tracing::error!("Unix socket server error: {}", error);
                 }
@@ -62,7 +63,7 @@ pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
             warn!("Unix socket server exited — shutting down");
             let _ = shutdown_tx.send(());
         }
-        _ = tokio::signal::ctrl_c() => {
+        _ = shutdown_signal() => {
             info!("Received shutdown signal");
             let _ = shutdown_tx.send(());
         }
@@ -71,7 +72,7 @@ pub(crate) async fn start_daemon(port_override: Option<u16>) -> Result<()> {
     if !unix_handle.is_finished() {
         tokio::select! {
             _ = &mut unix_handle => warn!("Unix socket server exited"),
-            _ = tokio::signal::ctrl_c() => {
+            _ = shutdown_signal() => {
                 info!("Received shutdown signal");
                 let _ = shutdown_tx.send(());
             }
@@ -90,15 +91,43 @@ pub(crate) async fn start_http_only(port: u16) -> Result<()> {
     let state = Arc::new(AppState::new(config.clone())?);
 
     let http_handle = tokio::spawn(async move {
-        if let Err(error) = http_server::start_with_state(config, state, port).await {
+        if let Err(error) = http::serve(state, port).await {
             tracing::error!("HTTP server error: {}", error);
         }
     });
 
     tokio::select! {
         _ = http_handle => warn!("HTTP server exited"),
-        _ = tokio::signal::ctrl_c() => info!("Received shutdown signal"),
+        _ = shutdown_signal() => info!("Received shutdown signal"),
     }
 
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut terminate = match signal(SignalKind::terminate()) {
+            Ok(stream) => Some(stream),
+            Err(error) => {
+                warn!("Could not install SIGTERM handler: {}", error);
+                None
+            }
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut stream) = terminate {
+                    stream.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }

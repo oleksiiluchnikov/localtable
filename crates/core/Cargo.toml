@@ -1,0 +1,15 @@
+[package]
+name = "localtable-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Byte cache with pluggable storage"
+
+[dependencies]
+anyhow = "1.0"
+lru = "0.12"
+serde = { version = "1.0", features = ["derive", "rc"] }
+tokio = { version = "1.35", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.35", features = ["macros", "rt"] }

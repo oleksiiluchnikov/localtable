@@ -1,0 +1,27 @@
+name: Render Homebrew Formula
+
+on:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  formula:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render formula
+        env:
+          TAG: ${{ github.ref_name }}
+          REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          curl -LsSf "${REPOSITORY_URL}/archive/${TAG}.tar.gz" -o source.tar.gz
+          sha256="$(shasum -a 256 source.tar.gz | cut -d ' ' -f 1)"
+          bash scripts/render-homebrew-formula.sh "${TAG#v}" "$sha256" "$REPOSITORY_URL" > localtable.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: localtable-homebrew-formula
+          path: localtable.rb

@@ -1,5 +1,4 @@
 -- Localtable client for Lua/Neovim
--- Version: 0.5.0
 
 local M = {}
 
@@ -28,7 +27,7 @@ M.config = {
   timeout_ms     = 5000,
   debug          = false,
   api_key        = nil,    -- Airtable access token; sent as Authorization: Bearer <token>
-  -- Time-based availability caching (from obsidian-airtable pattern):
+  -- Cache the last health-check result:
   available_ttl_ms   = 60000,  -- trust "daemon is up" for 60 s
   unavailable_ttl_ms = 10000,  -- retry "daemon is down" after 10 s
 }
@@ -159,25 +158,6 @@ local function decode_u32_be(s)
   return b1 * 16777216 + b2 * 65536 + b3 * 256 + b4
 end
 
---- Normalize a single record from either wire format to a plain table.
---- The daemon may return records as arrays [id, fields, createdTime] over the
---- MessagePack path, or as maps {id, fields, createdTime} over the HTTP path.
---- Always normalize to the map form so callers get a consistent shape.
---- @param rec any
---- @return LocaltableRecord
-local function normalize_record(rec)
-  if type(rec) == "table" and #rec >= 2 and type(rec[1]) == "string" then
-    -- Looks like an array-format record [id, fields, createdTime]
-    return {
-      id          = tostring(rec[1] or ""),
-      fields      = rec[2] or {},
-      createdTime = tostring(rec[3] or ""),
-    }
-  end
-  -- Already in map format (or unknown shape — return as-is)
-  return rec
-end
-
 --- Process all complete frames in read_buf.
 local function process_buf()
   while #read_buf >= 4 do
@@ -300,7 +280,9 @@ local function send_request(method, path, body, callback, extra_headers)
       method  = method,
       path    = path,
       body    = body,
-      headers = headers,
+      -- An empty Lua table encodes as an array, not a MessagePack map.
+      -- Omit optional headers instead of emitting the wrong wire type.
+      headers = next(headers) and headers or nil,
     }
 
     -- Encode request as MessagePack
@@ -385,8 +367,7 @@ end
 ---   filter       string?   — Airtable formula filter
 ---   fields       table?    — list of field names to return (field projection)
 ---   maxRecords   number?   — max records to return
----   force_refresh boolean? — bypass L1/L2 and refetch from Airtable
----   skip_daemon  boolean?  — bypass socket, use HTTP fallback
+---   force_refresh boolean? — bypass the cache and refetch from Airtable
 --- @param callback fun(records: table?, err: string?)
 function M.get_records(base_id, table_id, opts, callback)
   opts = opts or {}
@@ -416,7 +397,7 @@ function M.get_records(base_id, table_id, opts, callback)
 
   local headers = {}
   if opts.force_refresh then
-    headers["X-Localtable-Cache-Control"] = "bypass"
+    headers["X-Localtable-Cache-Control"] = "refresh"
   end
   if opts.resolve_links then
     headers["X-Localtable-Resolve-Links"] = "true"
@@ -428,24 +409,11 @@ function M.get_records(base_id, table_id, opts, callback)
       return
     end
 
-    -- Extract the records array from the response body
-    local raw_records = nil
-    if type(response) == "table" then
-      if response.records then
-        raw_records = response.records
-      elseif vim.tbl_islist and vim.tbl_islist(response) then
-        raw_records = response
-      end
+    if type(response) ~= "table" or type(response.records) ~= "table" then
+      callback(nil, "Invalid records response")
+      return
     end
-    raw_records = raw_records or {}
-
-    -- Normalize each record from array or map format
-    local records = {}
-    for i, rec in ipairs(raw_records) do
-      records[i] = normalize_record(rec)
-    end
-
-    callback(records, nil)
+    callback(response.records, nil)
   end, next(headers) and headers or nil)
 end
 
@@ -545,7 +513,7 @@ function M.search_records(base_id, table_id, query, opts, callback)
     local records = {}
     if type(response) == "table" and response.records then
       for i, rec in ipairs(response.records) do
-        records[i] = normalize_record(rec)
+        records[i] = rec
       end
     end
 
@@ -566,7 +534,7 @@ function M.create_record(base_id, table_id, fields, callback)
   local path = string.format("/v0/%s/%s", base_id, table_id)
   send_request("POST", path, { fields = fields }, function(response, err)
     if err then callback(nil, err) return end
-    callback(normalize_record(response), nil)
+    callback(response, nil)
   end)
 end
 
@@ -586,7 +554,7 @@ function M.create_records(base_id, table_id, fields_list, callback)
     local records = {}
     if type(response) == "table" and response.records then
       for i, rec in ipairs(response.records) do
-        records[i] = normalize_record(rec)
+        records[i] = rec
       end
     end
     callback(records, nil)
@@ -603,7 +571,7 @@ function M.update_record(base_id, table_id, record_id, fields, callback)
   local path = string.format("/v0/%s/%s/%s", base_id, table_id, record_id)
   send_request("PATCH", path, { fields = fields }, function(response, err)
     if err then callback(nil, err) return end
-    callback(normalize_record(response), nil)
+    callback(response, nil)
   end)
 end
 
@@ -619,7 +587,7 @@ function M.update_records(base_id, table_id, updates, callback)
     local records = {}
     if type(response) == "table" and response.records then
       for i, rec in ipairs(response.records) do
-        records[i] = normalize_record(rec)
+        records[i] = rec
       end
     end
     callback(records, nil)
